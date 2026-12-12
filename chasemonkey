@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChaseMonkey
 // @namespace    https://trans-logistics.amazon.com/
-// @version      1.3.0
+// @version      1.4.0
 // @description  CPT chase assistant: pulls outbound loads and in-facility containers straight from the dock view's data API, posts a Slack alert before departure, and generates scannable barcodes for high-dwell pallets.
 // @match        *://trans-logistics.amazon.com/ssp/dock/hrz/ob*
 // @match        *://trans-logistics-eu.amazon.com/ssp/dock/hrz/ob*
@@ -10,7 +10,7 @@
 // @grant        GM_setValue
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
-// @connect      hooks.slack.com
+// @connect      chasemonkey.jonamcms.workers.dev
 // @connect      trans-logistics.amazon.com
 // @connect      trans-logistics-eu.amazon.com
 // @noframes
@@ -24,7 +24,6 @@
    * CONFIG
    * ================================================================== */
   const DEFAULTS = {
-    webhookUrl: '',                  // fixed — see WEBHOOK_URL below (not editable in the UI)
     slackEnabled: false,             // auto-post is OFF by default; manual posting always works
     mention: '',                     // e.g. <!channel>
     chaseLeadMin: 30,                // chase starts this many minutes before scheduled departure
@@ -49,11 +48,12 @@
     muted: false,                    // silences the beep + desktop notification (Slack is unaffected)
     desktopNotify: true,
   };
-  const WEBHOOK_URL = 'https://hooks.slack.com/services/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';
+  // Slack posts go through a Cloudflare Worker that holds the real webhook (env var CM_WEBHOOK).
+  const WORKER_URL = 'https://chasemonkey.jonamcms.workers.dev';
+  const API_TOKEN = 'yvVzco7XBGnllonK_JO6_WPhPchBSBoHnSVeqTuKJlo';    // must equal the Worker's CM_TOKEN secret
   const saved = GM_getValue('cfg', {});
   if ((saved._v || 0) < 2) { saved.slackEnabled = false; saved._v = 2; GM_setValue('cfg', saved); }   // one-time reset: auto-post off
   const cfg = Object.assign({}, DEFAULTS, saved);
-  cfg.webhookUrl = WEBHOOK_URL;      // always use the built-in webhook, ignoring any previously saved value
   const saveCfg = () => GM_setValue('cfg', cfg);
 
   const state = { q: { chase: '', dwell: '' }, loads: [], tab: 'chase', open: true, enlarge: null, msg: '', err: false, progress: '', lastRefresh: null, note: '', dump: '' };
@@ -242,12 +242,19 @@
    * ================================================================== */
   function slackPost(text) {
     return new Promise((resolve, reject) => {
-      if (!/^https:\/\/hooks\.slack\.com\//.test(cfg.webhookUrl)) return reject(new Error('Webhook URL missing or not a hooks.slack.com URL'));
       GM_xmlhttpRequest({
-        method: 'POST', url: cfg.webhookUrl, headers: { 'Content-Type': 'application/json' }, data: JSON.stringify({ text }),
-        onload: r => (r.status >= 200 && r.status < 300) ? resolve() : reject(new Error(`Slack ${r.status}: ${r.responseText}`)),
-        onerror: () => reject(new Error('Network error posting to Slack')),
-        ontimeout: () => reject(new Error('Slack request timed out')),
+        method: 'POST', url: WORKER_URL, timeout: 20000,
+        headers: { 'Content-Type': 'application/json', 'X-CM-Token': API_TOKEN },
+        data: JSON.stringify({ text }),
+        onload: r => {
+          let j = null; try { j = JSON.parse(r.responseText); } catch (e) { /* not JSON */ }
+          if (r.status === 200 && j && j.ok) return resolve();
+          if (r.status === 401) return reject(new Error('Slack relay rejected the token — API_TOKEN must match the Worker\'s CM_TOKEN'));
+          if (r.status === 404 || r.status === 0) return reject(new Error('Slack relay not found — is the Worker deployed at ' + WORKER_URL + '?'));
+          reject(new Error(`Slack relay ${r.status}: ${(j && j.error) || String(r.responseText).slice(0, 120)}`));
+        },
+        onerror: () => reject(new Error('Could not reach the Slack relay (' + WORKER_URL + ')')),
+        ontimeout: () => reject(new Error('Slack relay timed out')),
       });
     });
   }
@@ -308,7 +315,6 @@
 
   // Manual posting — works regardless of the auto-alert toggle and doesn't affect the auto-alert history.
   async function postLoad(l) {
-    if (!/^https:\/\/hooks\.slack\.com\//.test(cfg.webhookUrl)) { flash('Set a Slack webhook URL in Settings first', true); return false; }
     if (!l.fetchedAt || Date.now() - l.fetchedAt > cfg.staleMin * 60000) await refreshContainers(l);
     try { await slackPost(chaseMessage(l, 'manual')); flash(`Posted ${l.vrid} to Slack`); return true; }
     catch (e) { flash('Slack FAILED: ' + e.message, true); return false; }
@@ -366,7 +372,7 @@
         beep();
         notify(`CPT chase: ${l.route || l.vrid}`, `Departs ${fmtTime(l.sdt)} — ${palletsOf(l).filter(needsChase).length} high-dwell pallets, ${palletsOf(l).length} in facility`);
       }
-      if (cfg.slackEnabled && cfg.webhookUrl) {
+      if (cfg.slackEnabled) {
         try { await slackPost(chaseMessage(l, stage.tag)); flash(`Slack alert sent: ${l.vrid}`); }
         catch (e) { fresh.forEach(s => { delete sent[`${base}|${s.tag}`]; }); GM_setValue('sent', sent); flash('Slack FAILED (will retry): ' + e.message, true); }
       }
