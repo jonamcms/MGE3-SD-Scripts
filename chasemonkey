@@ -1,0 +1,741 @@
+// ==UserScript==
+// @name         ChaseMonkey
+// @namespace    https://trans-logistics.amazon.com/
+// @version      1.3.0
+// @description  CPT chase assistant: pulls outbound loads and in-facility containers straight from the dock view's data API, posts a Slack alert before departure, and generates scannable barcodes for high-dwell pallets.
+// @match        *://trans-logistics.amazon.com/ssp/dock/hrz/ob*
+// @match        *://trans-logistics-eu.amazon.com/ssp/dock/hrz/ob*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addStyle
+// @grant        GM_registerMenuCommand
+// @connect      hooks.slack.com
+// @connect      trans-logistics.amazon.com
+// @connect      trans-logistics-eu.amazon.com
+// @noframes
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  /* ================================================================== *
+   * CONFIG
+   * ================================================================== */
+  const DEFAULTS = {
+    webhookUrl: '',                  // fixed — see WEBHOOK_URL below (not editable in the UI)
+    slackEnabled: false,             // auto-post is OFF by default; manual posting always works
+    mention: '',                     // e.g. <!channel>
+    chaseLeadMin: 30,                // chase starts this many minutes before scheduled departure
+    dwellHrs: 3,                     // high dwell = MORE than this many hours
+    horizonHrs: 4,                   // loads departing within the next N hours
+    lateGraceHrs: 2,                 // also include loads whose departure time passed up to N hours ago (not yet departed)
+    loadRefreshSec: 60,              // how often the load list is re-pulled
+    containerRefreshMin: 5,          // how often each load's containers are re-pulled
+    staleMin: 3,                     // container data older than this is re-pulled right before a Slack alert
+    nodeOverride: '',                // leave blank to read the node from the page's node selector
+    loadCategories: 'outboundScheduled,outboundInProgress',
+    shippingPurposeType: 'NON-TRANSSHIPMENT,SHIP_WITH_AMAZON',
+    skipStatusRegex: 'FINISHED_LOADING|COMPLETED|DEPART|CANCEL',
+    areaRegex: 'STACKING_AREA|STAGING_AREA|GENERAL_AREA|DOCK_DOOR|YARD',   // location types whose children are pallets/cages
+    leafRegex: 'PALLET|CAGE|CART|TOTE|GAYLORD|BAG',                        // child container types that always count as a pallet
+    barcodeField: 'label',           // used only when neither ID matches idRegex: 'label' or 'containerId'
+    idRegex: '^(CART|PALLET)_',      // barcodes are made for IDs like CART_xyz / PALLET_xyz
+    strictIds: true,                 // ignore containers whose ID doesn't match idRegex
+    reminderMins: '',                // optional extra Slack updates, e.g. "15,5" (minutes before departure)
+    sortChase: 'cpt',                // Chase tab sort: cpt | dock | route | high | count
+    sortDwell: 'cpt',                // High Dwell tab sort: cpt | dwell | loc | dock | id
+    muted: false,                    // silences the beep + desktop notification (Slack is unaffected)
+    desktopNotify: true,
+  };
+  const WEBHOOK_URL = 'https://hooks.slack.com/services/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';
+  const saved = GM_getValue('cfg', {});
+  if ((saved._v || 0) < 2) { saved.slackEnabled = false; saved._v = 2; GM_setValue('cfg', saved); }   // one-time reset: auto-post off
+  const cfg = Object.assign({}, DEFAULTS, saved);
+  cfg.webhookUrl = WEBHOOK_URL;      // always use the built-in webhook, ignoring any previously saved value
+  const saveCfg = () => GM_setValue('cfg', cfg);
+
+  const state = { q: { chase: '', dwell: '' }, loads: [], tab: 'chase', open: true, enlarge: null, msg: '', err: false, progress: '', lastRefresh: null, note: '', dump: '' };
+  const store = new Map();           // vrId -> load record (keeps container data between refreshes)
+  let running = false;
+
+  /* ================================================================== *
+   * HELPERS
+   * ================================================================== */
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const pad = n => String(n).padStart(2, '0');
+  const fmtTime = d => d ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '--:--';
+  const fmtDur = m => m == null ? '—' : `${Math.floor(m / 60)}h ${pad(Math.floor(m % 60))}m`;
+  const rx = (s, f = 'i') => { try { return new RegExp(s, f); } catch (e) { return /$^/; } };
+
+  const MON = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+  function parseDMY(s) {             // "11-Dec-26 11:45" (same format the example script parses for parentChildAssTime)
+    const m = String(s || '').match(/(\d{1,2})-([A-Za-z]{3})-(\d{2,4})\s+(\d{1,2}):(\d{2})/);
+    if (!m) return null;
+    let y = +m[3]; if (y < 100) y += 2000;
+    return new Date(y, MON[m[2].toLowerCase()], +m[1], +m[4], +m[5]);
+  }
+  function toDate(v) {               // epoch seconds, epoch ms, ISO string or dd-Mon-yy string
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return new Date(v > 1e12 ? v : v * 1000);
+    if (/^\d+$/.test(String(v))) return toDate(+v);
+    const d = parseDMY(v);
+    if (d) return d;
+    const t = Date.parse(v);
+    return isNaN(t) ? null : new Date(t);
+  }
+
+  /* ================================================================== *
+   * DATA LAYER  — same fetchdata calls the dock page itself makes
+   * ================================================================== */
+  function getNodeId() {
+    if (cfg.nodeOverride) return cfg.nodeOverride.trim();
+    const sel = document.querySelector('[data-testid="availableNodeName"]');
+    if (sel && sel.value) return sel.value;
+    const q = new URLSearchParams(location.search).get('nodeId');
+    return q || '';
+  }
+
+  function api(entity, params) {
+    const nodeId = getNodeId();
+    if (!nodeId) return Promise.reject(new Error('Node ID not found — pick a node on the page or set it in Settings'));
+    const qs = Object.entries(Object.assign({ entity, nodeId }, params)).map(([k, v]) => `${k}=${v}`).join('&');
+    const url = `${location.origin}/ssp/dock/hrz/ob/fetchdata?${qs}`;
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 30000,
+        headers: { 'Accept': 'application/json, text/plain, */*', 'Content-Type': 'application/json', 'Cache-Control': 'no-cache', 'Pragma': 'no-cache', 'X-Requested-With': 'XMLHttpRequest' },
+        onload: r => {
+          if (r.status !== 200) return reject(new Error(`${entity}: HTTP ${r.status}`));
+          try { resolve(JSON.parse(r.responseText)); }
+          catch (e) { reject(new Error(/midway|<html/i.test(String(r.responseText).slice(0, 400)) ? 'Midway session expired — refresh the page and re-authenticate' : `${entity}: response was not JSON`)); }
+        },
+        onerror: () => reject(new Error(`${entity}: network error`)),
+        ontimeout: () => reject(new Error(`${entity}: timed out`)),
+      });
+    });
+  }
+
+  async function refreshLoads() {
+    // The API takes wall-clock time expressed as epoch ms (same shift the example script applies).
+    const localNow = Date.now() - new Date().getTimezoneOffset() * 60000;
+    const data = await api('getOutboundDockView', {
+      startDate: localNow - cfg.lateGraceHrs * 3600e3,
+      endDate: localNow + cfg.horizonHrs * 3600e3,
+      loadCategories: cfg.loadCategories,
+      shippingPurposeType: cfg.shippingPurposeType,
+    });
+    const rows = data && data.ret && data.ret.aaData;
+    if (!Array.isArray(rows)) throw new Error('Unexpected getOutboundDockView response (no ret.aaData)');
+    state.rawLoad = rows[0] && rows[0].load;
+
+    const skip = rx(cfg.skipStatusRegex);
+    const keep = [];
+    rows.forEach(r => {
+      const x = r && r.load;
+      if (!x || !x.vrId) return;
+      let l = store.get(x.vrId);
+      if (!l) { l = { vrid: x.vrId, pallets: [], loose: { received: 0, diverted: 0, other: 0 }, fetchedAt: 0, err: '' }; store.set(l.vrid, l); }
+      Object.assign(l, {
+        planId: x.planId, loadGroupId: x.loadGroupId, route: x.route || '', status: x.status || '',
+        sdt: toDate(x.scheduledDepartureTime), cpt: toDate(x.criticalPullTime),
+        location: x.dockDoor || x.location || '', carrier: x.carrierGroup || '',
+      });
+      if (l.sdt && !skip.test(l.status)) keep.push(l);
+    });
+    state.loads = keep.sort((a, b) => ((a.cpt || a.sdt) - (b.cpt || b.sdt)) || (a.sdt - b.sdt));
+  }
+
+  // NOTE: "inFaciltiy" is spelled that way in the real API (the example script uses the same spelling).
+  async function refreshContainers(l) {
+    if (!l.loadGroupId) { l.err = 'No loadGroupId on this load'; return; }
+    try {
+      const d = await api('getContainerDetailsForLoadGroupId', { loadGroupId: l.loadGroupId, vrId: l.vrid, status: 'inFaciltiy' });
+      if (!d || !d.ret) throw new Error('Unexpected container response (no ret)');
+      const root = d.ret.aaData && d.ret.aaData.ROOT_NODE;
+      const ex = extract(Array.isArray(root) ? root : []);
+      l.pallets = ex.pallets; l.loose = ex.loose; l.skipped = ex.skipped; l.fetchedAt = Date.now(); l.err = '';
+    } catch (e) { l.err = e.message; }
+  }
+
+  // ROOT_NODE = list of location nodes { container:{contType,label,...}, childNodes:[ pallets / packages ] }
+  // The node can carry two IDs (label + containerId). Prefer whichever looks like CART_xyz / PALLET_xyz.
+  function pickId(cc) {
+    const idRx = rx(cfg.idRegex);
+    const cands = [cc.label, cc.containerId].filter(Boolean);
+    return cands.find(x => idRx.test(x)) || (cfg.barcodeField === 'containerId' ? cc.containerId : cc.label) || cands[0] || '';
+  }
+
+  function extract(root) {
+    const areaRx = rx(cfg.areaRegex), leafRx = rx(cfg.leafRegex), idRx = rx(cfg.idRegex);
+    const pallets = [], skipped = [], loose = { received: 0, diverted: 0, other: 0 }, seen = new Set();
+    root.forEach(area => {
+      const a = area.container || {}, type = a.contType || '', kids = area.childNodes || [];
+      if (/SLAM_STATION|SORTER/i.test(type)) { loose.received += kids.length; return; }
+      if (/CHUTE/i.test(type)) { loose.diverted += kids.length; return; }
+      kids.forEach(c => {
+        const cc = c.container || {}, sub = c.childNodes || [], id = pickId(cc);
+        const isPallet = areaRx.test(type) && (sub.length > 0 || leafRx.test(cc.contType || '') || idRx.test(id));
+        if (!isPallet) { loose.other++; return; }
+        if (cfg.strictIds && !idRx.test(id)) { skipped.push(id); return; }
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        pallets.push({
+          id, parent: a.label || type, parentType: type,
+          filter: cc.stackFilter || (sub[0] && sub[0].container && sub[0].container.stackFilter) || '',
+          assignedAt: parseDMY(cc.parentChildAssTime), pkgCount: sub.length,
+        });
+      });
+    });
+    return { pallets, loose, skipped };
+  }
+
+  async function pool(items, n, fn) {
+    let i = 0;
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
+  }
+
+  async function refreshAll(force) {
+    if (running) return;
+    running = true; state.progress = 'Refreshing…'; render();
+    try {
+      await refreshLoads();
+      state.note = '';
+      const due = state.loads.filter(l => force || Date.now() - l.fetchedAt > cfg.containerRefreshMin * 60000);
+      await pool(due, 3, refreshContainers);
+      state.lastRefresh = new Date();
+    } catch (e) { state.note = e.message; }
+    finally { running = false; state.progress = ''; render(); }
+  }
+
+  /* ================================================================== *
+   * DERIVED VALUES
+   * ================================================================== */
+  const minsTo = l => l.sdt ? (l.sdt.getTime() - Date.now()) / 60000 : null;
+  const dwellOf = p => p.assignedAt ? Math.max(0, (Date.now() - p.assignedAt.getTime()) / 60000) : null;
+  const isHigh = p => { const d = dwellOf(p); return d != null && d > cfg.dwellHrs * 60; };
+  const foundMap = () => {
+    const f = GM_getValue('found', {}), cutoff = Date.now() - 12 * 3600e3;
+    Object.keys(f).forEach(k => { if (f[k] < cutoff) delete f[k]; });
+    return f;
+  };
+  const isFound = p => !!foundMap()[p.id];
+  const needsChase = p => isHigh(p) && !isFound(p);
+  const palletsOf = l => l.pallets || [];
+  // Loads sharing a CPT can return the same pallets, so each pallet is listed once (under its earliest load).
+  function highList(includeFound) {
+    const seen = new Set(), out = [];
+    state.loads.forEach(l => palletsOf(l).forEach(p => {
+      if (!isHigh(p) || seen.has(p.id)) return;
+      seen.add(p.id);
+      if (!includeFound && isFound(p)) return;
+      out.push(Object.assign({}, p, { load: l, dwellMin: dwellOf(p) }));
+    }));
+    return out.sort((x, y) => (x.load.sdt - y.load.sdt) || (y.dwellMin - x.dwellMin));
+  }
+  const allHigh = () => highList(false);
+  const looseTotal = l => l.loose ? l.loose.received + l.loose.diverted + l.loose.other : 0;
+
+  /* ================================================================== *
+   * SLACK
+   * ================================================================== */
+  function slackPost(text) {
+    return new Promise((resolve, reject) => {
+      if (!/^https:\/\/hooks\.slack\.com\//.test(cfg.webhookUrl)) return reject(new Error('Webhook URL missing or not a hooks.slack.com URL'));
+      GM_xmlhttpRequest({
+        method: 'POST', url: cfg.webhookUrl, headers: { 'Content-Type': 'application/json' }, data: JSON.stringify({ text }),
+        onload: r => (r.status >= 200 && r.status < 300) ? resolve() : reject(new Error(`Slack ${r.status}: ${r.responseText}`)),
+        onerror: () => reject(new Error('Network error posting to Slack')),
+        ontimeout: () => reject(new Error('Slack request timed out')),
+      });
+    });
+  }
+
+  const reminderList = () => String(cfg.reminderMins || '').split(/[,\s]+/).map(Number).filter(n => n > 0 && n < cfg.chaseLeadMin).sort((x, y) => y - x);
+
+  // Groups carts/pallets by location (staging / stacking / etc.), oldest-dwell location first.
+  function groupByLocation(list) {
+    const m = new Map();
+    list.forEach(p => { if (!m.has(p.parent)) m.set(p.parent, []); m.get(p.parent).push(p); });
+    return [...m.entries()]
+      .map(([loc, items]) => ({ loc, items: items.sort((a, b) => (dwellOf(b) || 0) - (dwellOf(a) || 0)) }))
+      .sort((a, b) => (dwellOf(b.items[0]) || 0) - (dwellOf(a.items[0]) || 0));
+  }
+  const cptLabel = l => `CPT ${fmtTime(l.cpt || l.sdt)}`;
+
+  // ---- search / sort helpers
+  const norm = x => String(x == null ? '' : x).toLowerCase();
+  const terms = q => norm(q).split(/\s+/).filter(Boolean);
+  const hit = (hay, ts) => ts.every(t => hay.includes(t));
+  const dockOf = l => l.location || '';
+  const loadHay = l => norm([l.vrid, l.route, l.status, l.carrier, dockOf(l), 'dock', cptLabel(l), fmtTime(l.sdt), fmtTime(l.cpt)].join(' '));
+  const natural = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
+  const dockCmp = (a, b) => { const x = dockOf(a), y = dockOf(b); return (!x !== !y) ? (x ? -1 : 1) : natural(x, y); };
+
+  // What the High Dwell tab shows (search + sort applied). Printing and copying use the same list.
+  function dwellList() {
+    const ts = terms(state.q.dwell);
+    const list = allHigh().filter(p => !ts.length || hit(norm(`${p.id} ${p.parent} `) + loadHay(p.load), ts));
+    const cmp = {
+      dwell: (x, y) => y.dwellMin - x.dwellMin,
+      loc: (x, y) => natural(x.parent, y.parent) || (y.dwellMin - x.dwellMin),
+      dock: (x, y) => dockCmp(x.load, y.load) || (x.load.sdt - y.load.sdt) || (y.dwellMin - x.dwellMin),
+      id: (x, y) => natural(x.id, y.id),
+    }[cfg.sortDwell];
+    return cmp ? list.sort(cmp) : list;
+  }
+
+  function chaseMessage(l, tag) {
+    const p = palletsOf(l);
+    const hi = p.filter(needsChase).length;
+    const m = Math.max(0, Math.round(minsTo(l)));
+    const head = /^r\d/.test(tag) ? `:alarm_clock: *CHASE UPDATE — ${m} min left*` : ':rotating_light: *CPT CHASE*';
+    let t = `${cfg.mention ? cfg.mention + ' ' : ''}${head} — *${cptLabel(l)}* · ${l.route || l.vrid} (VRID \`${l.vrid}\`) departs *${fmtTime(l.sdt)}* (${m} min)${l.location ? ` · dock ${l.location}` : ''}\n`;
+    if (!l.fetchedAt) return t + '_Container data could not be read for this load._';
+    t += `Carts/pallets still in facility: *${p.length}*${hi ? ` — :hourglass_flowing_sand: *${hi}* over ${cfg.dwellHrs}h dwell` : ''}`;
+    if (looseTotal(l)) t += `\nLoose packages: received ${l.loose.received}, diverted ${l.loose.diverted}${l.loose.other ? `, other ${l.loose.other}` : ''}`;
+    let shown = 0;
+    for (const g of groupByLocation(p)) {
+      if (shown >= 25) break;
+      const take = g.items.slice(0, 25 - shown);
+      t += `\n*${g.loc}*\n` + take.map(x => `   • \`${x.id}\` — ${fmtDur(dwellOf(x))}${needsChase(x) ? ' :warning:' : ''}`).join('\n');
+      shown += take.length;
+    }
+    if (p.length > shown) t += `\n…and ${p.length - shown} more`;
+    return t;
+  }
+
+  // Manual posting — works regardless of the auto-alert toggle and doesn't affect the auto-alert history.
+  async function postLoad(l) {
+    if (!/^https:\/\/hooks\.slack\.com\//.test(cfg.webhookUrl)) { flash('Set a Slack webhook URL in Settings first', true); return false; }
+    if (!l.fetchedAt || Date.now() - l.fetchedAt > cfg.staleMin * 60000) await refreshContainers(l);
+    try { await slackPost(chaseMessage(l, 'manual')); flash(`Posted ${l.vrid} to Slack`); return true; }
+    catch (e) { flash('Slack FAILED: ' + e.message, true); return false; }
+  }
+  async function postAll() {
+    const due = state.loads.filter(l => minsTo(l) <= cfg.chaseLeadMin);
+    if (!due.length) return flash('No loads inside the chase window yet — open a load and use "Post to Slack"', true);
+    let n = 0;
+    for (const l of due) { if (await postLoad(l)) n++; await new Promise(r => setTimeout(r, 600)); }
+    flash(`Posted ${n} of ${due.length} chase messages`);
+  }
+
+  function beep() {
+    if (cfg.muted) return;
+    try {
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      [0, 0.25, 0.5].forEach(t => {
+        const o = ac.createOscillator(), g = ac.createGain();
+        o.frequency.value = 880; g.gain.value = 0.2; o.connect(g); g.connect(ac.destination);
+        o.start(ac.currentTime + t); o.stop(ac.currentTime + t + 0.15);
+      });
+      setTimeout(() => ac.close(), 1500);
+    } catch (e) { /* audio blocked — ignore */ }
+  }
+  function notify(title, body) {
+    if (cfg.muted || !cfg.desktopNotify || !('Notification' in window)) return;
+    if (Notification.permission === 'granted') new Notification(title, { body, tag: 'chasemonkey' });
+    else if (Notification.permission !== 'denied') Notification.requestPermission();
+  }
+
+  // Runs every 15s. For each load, fires the chase-start alert and any reminders once each
+  // (beep + desktop notification + Slack). If several stages were crossed at once, only the latest is sent.
+  async function checkChase() {
+    const sent = GM_getValue('sent', {});
+    const cutoff = Date.now() - 24 * 3600e3;
+    Object.keys(sent).forEach(k => { if (sent[k] < cutoff) delete sent[k]; });
+    const stages = [{ tag: 'start', min: cfg.chaseLeadMin }, ...reminderList().map(r => ({ tag: 'r' + r, min: r }))];
+
+    for (const l of state.loads) {
+      const m = minsTo(l);
+      if (m == null || m <= -15) continue;
+      const base = `${l.vrid}|${l.sdt.getTime()}`;
+      const crossed = stages.filter(s => m <= s.min);
+      const fresh = crossed.filter(s => !sent[`${base}|${s.tag}`]);
+      if (!fresh.length) continue;
+      crossed.forEach(s => { sent[`${base}|${s.tag}`] = Date.now(); });   // mark first so a slow request can't double-send
+      GM_setValue('sent', sent);
+
+      const stage = crossed[crossed.length - 1];
+      if (!l.fetchedAt || Date.now() - l.fetchedAt > cfg.staleMin * 60000) await refreshContainers(l);
+
+      const lkey = `${base}|${stage.tag}|L`;
+      if (!sent[lkey]) {
+        sent[lkey] = Date.now();
+        beep();
+        notify(`CPT chase: ${l.route || l.vrid}`, `Departs ${fmtTime(l.sdt)} — ${palletsOf(l).filter(needsChase).length} high-dwell pallets, ${palletsOf(l).length} in facility`);
+      }
+      if (cfg.slackEnabled && cfg.webhookUrl) {
+        try { await slackPost(chaseMessage(l, stage.tag)); flash(`Slack alert sent: ${l.vrid}`); }
+        catch (e) { fresh.forEach(s => { delete sent[`${base}|${s.tag}`]; }); GM_setValue('sent', sent); flash('Slack FAILED (will retry): ' + e.message, true); }
+      }
+    }
+    GM_setValue('sent', sent);
+  }
+
+  /* ================================================================== *
+   * CODE 128 (subset B) -> SVG
+   * ================================================================== */
+  const C128 = ['212222','222122','222221','121223','121322','131222','122213','122312','132212','221213','221312','231212','112232','122132','122231','113222','123122','123221','223211','221132','221231','213212','223112','312131','311222','321122','321221','312212','322112','322211','212123','212321','232121','111323','131123','131321','112313','132113','132311','211313','231113','231311','112133','112331','132131','113123','113321','133121','313121','211331','231131','213113','213311','213131','311123','311321','331121','312113','312311','332111','314111','221411','431111','111224','111422','121124','121421','141122','141221','112214','112412','122114','122411','142112','142211','241211','221114','413111','241112','134111','111242','121142','121241','114212','124112','124211','411212','421112','421211','212141','214121','412121','111143','111341','131141','114113','114311','411113','411311','113141','114131','311141','411131','211412','211214','211232','2331112'];
+
+  function code128SVG(text, { module = 2, height = 70, label = true } = {}) {
+    const t = String(text).replace(/[^\x20-\x7e]/g, '?');
+    const codes = [104];
+    for (const ch of t) codes.push(ch.charCodeAt(0) - 32);
+    let sum = codes[0];
+    for (let i = 1; i < codes.length; i++) sum += codes[i] * i;
+    codes.push(sum % 103, 106);
+    const quiet = 10;
+    let x = quiet * module, bars = '';
+    codes.forEach(c => {
+      const p = C128[c];
+      for (let i = 0; i < p.length; i++) {
+        const w = +p[i] * module;
+        if (i % 2 === 0) bars += `<rect x="${x}" y="0" width="${w}" height="${height}" fill="#000"/>`;
+        x += w;
+      }
+    });
+    const W = x + quiet * module, H = height + (label ? 16 : 0);
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" preserveAspectRatio="xMidYMid meet"><rect width="${W}" height="${H}" fill="#fff"/>${bars}${label ? `<text x="${W / 2}" y="${H - 3}" font-family="monospace" font-size="13" text-anchor="middle" fill="#000">${esc(t)}</text>` : ''}</svg>`;
+  }
+
+  function printBarcodes() {
+    const hd = dwellList();
+    if (!hd.length) return flash('No high-dwell carts/pallets to print');
+    const w = window.open('', '_blank');
+    if (!w) return flash('Popup blocked — allow popups for this site', true);
+    w.document.write(`<!doctype html><title>ChaseMonkey barcodes</title>
+      <style>body{font-family:Arial,sans-serif;margin:12px}.c{display:inline-block;border:1px solid #999;margin:6px;padding:8px;text-align:center;page-break-inside:avoid}
+      .c svg{width:420px;height:auto}.loc{font-size:20px;font-weight:bold}.id{font-family:monospace;font-size:16px;margin-bottom:2px}.m{font-size:12px;margin-top:2px}h2{margin:0 0 8px}</style>
+      <h2>High-dwell carts/pallets (&gt; ${cfg.dwellHrs}h) — ${new Date().toLocaleString()}</h2>
+      ${hd.map(p => `<div class="c"><div class="loc">${esc(p.parent)}</div><div class="id">${esc(p.id)}</div>${code128SVG(p.id, { module: 2, height: 80, label: false })}<div class="m">${cptLabel(p.load)} &middot; Dock ${esc(dockOf(p.load) || '—')} &middot; ${esc(p.load.route)} &middot; departs ${fmtTime(p.load.sdt)} &middot; <b>${fmtDur(p.dwellMin)}</b></div></div>`).join('')}
+      <script>setTimeout(()=>window.print(),300)<\/script>`);
+    w.document.close();
+  }
+
+  /* ================================================================== *
+   * UI
+   * ================================================================== */
+  GM_addStyle(`
+    #cm-root{position:fixed;right:14px;bottom:14px;z-index:2147483647;font:13px/1.35 Arial,Helvetica,sans-serif;color:#1b1b1b}
+    #cm-root *{box-sizing:border-box}
+    #cm-fab{background:#232f3e;color:#ff9900;border:2px solid #ff9900;border-radius:22px;padding:8px 14px;font-weight:bold;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+    #cm-panel{width:460px;max-height:80vh;display:flex;flex-direction:column;background:#fff;border:2px solid #232f3e;border-radius:8px;box-shadow:0 4px 18px rgba(0,0,0,.45);overflow:hidden}
+    #cm-head{background:#232f3e;color:#ff9900;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;font-weight:bold;cursor:move}
+    #cm-head small{color:#ccc;font-weight:normal;margin-left:8px}
+    #cm-head button{background:none;border:0;color:#fff;cursor:pointer;font-size:15px}
+    #cm-tabs{display:flex;background:#eee;border-bottom:1px solid #ccc}
+    #cm-tabs button{flex:1;padding:7px;border:0;background:none;cursor:pointer;font-weight:bold;color:#555}
+    #cm-tabs button.on{background:#fff;color:#232f3e;border-bottom:3px solid #ff9900}
+    #cm-bar{padding:6px 8px;background:#fff8e1;border-bottom:1px solid #ffe082;font-size:12px}
+    #cm-body{padding:8px;overflow:auto;flex:1}
+    #cm-mark{padding:2px 8px;font-size:9px;color:#8a8f98;text-align:center;background:#fafafa;border-top:1px solid #eee;user-select:text}
+    #cm-toast{padding:6px 10px;font-size:12px;background:#e8f5e9;border-top:1px solid #c8e6c9}
+    #cm-toast.err{background:#ffebee;border-color:#ffcdd2;color:#b71c1c}
+    .cm-load{border:1px solid #ccc;border-left:6px solid #2e7d32;border-radius:4px;margin-bottom:6px;padding:6px 8px}
+    .cm-load.warn{border-left-color:#f9a825}.cm-load.chase{border-left-color:#c62828;background:#fff5f5}
+    .cm-load-h{display:flex;justify-content:space-between;gap:6px;cursor:pointer;font-weight:bold}
+    .cm-sub{font-weight:normal;font-size:11px;color:#555}
+    .cm-pill{display:inline-block;border-radius:10px;padding:0 7px;font-size:11px;background:#232f3e;color:#fff;margin-left:4px}
+    .cm-pill.red{background:#c62828}.cm-pill.amb{background:#f9a825;color:#000}.cm-pill.dock{background:#3a4553}
+    .cm-cages{margin-top:5px;display:none}.cm-load.x .cm-cages{display:block}
+    .cm-row{display:flex;justify-content:space-between;gap:6px;padding:2px 0;border-top:1px dotted #ddd;font-family:monospace;font-size:11px}
+    .cm-row.hd{color:#b71c1c;font-weight:bold}
+    .cm-err{color:#b71c1c;font-size:11px}.cm-note{color:#8a6d00;font-size:11px}
+    .cm-loc{font-weight:bold;margin-top:6px;font-size:12px;color:#232f3e}
+    .cm-bc .loc{font-size:16px;font-weight:bold}.cm-bc .id{font-family:monospace;font-size:14px;margin-bottom:2px}
+    .cm-btn{background:#ff9900;border:1px solid #c77700;border-radius:4px;padding:5px 10px;cursor:pointer;font-weight:bold;margin:0 4px 6px 0}
+    .cm-btn.sec{background:#eee;border-color:#bbb}
+    .cm-bc{border:1px solid #bbb;border-radius:4px;padding:6px;margin-bottom:8px;text-align:center;cursor:zoom-in}
+    .cm-bc svg{max-width:100%;height:auto}.cm-bc .m{font-size:12px;color:#444}
+    .cm-bc.big{position:fixed;inset:8% 8%;background:#fff;z-index:2147483647;display:flex;flex-direction:column;justify-content:center;border:3px solid #232f3e;cursor:zoom-out}
+    .cm-bc.big svg{width:100%;max-height:60vh}
+    #cm-body label{display:block;margin:6px 0 2px;font-weight:bold;font-size:12px}
+    #cm-body input[type=text],#cm-body input[type=number],#cm-body input[type=password],#cm-body select{width:100%;padding:4px;border:1px solid #aaa;border-radius:3px}
+    #cm-body details{margin:8px 0}
+  `);
+
+  const root = document.createElement('div');
+  root.id = 'cm-root';
+  document.body.appendChild(root);
+  const pos = GM_getValue('pos', null);
+  if (pos) { root.style.left = pos.left; root.style.top = pos.top; root.style.right = 'auto'; root.style.bottom = 'auto'; }
+
+  let toastTimer;
+  function flash(msg, err) {
+    state.msg = msg; state.err = !!err;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { state.msg = ''; render(); }, 8000);
+    render();
+  }
+
+  const expanded = new Set();
+
+  function controls(tab, sorts, current, shown, total) {
+    const q = state.q[tab];
+    return `<div style="display:flex;gap:6px;margin:2px 0 4px;align-items:center">
+      <input type="text" class="cm-q" id="cm-q-${tab}" placeholder="Search ID, location, dock, CPT, route…" value="${esc(q)}" style="flex:1;min-width:0">
+      ${q ? `<button class="cm-btn sec" style="margin:0;padding:3px 8px" data-a="clearq" data-t="${tab}" title="Clear search">✕</button>` : ''}
+      <select class="cm-sort" id="cm-sort-${tab}" style="width:auto" title="Sort by">${sorts.map(([v, t]) => `<option value="${v}" ${v === current ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    </div><div class="cm-sub" style="margin-bottom:6px">Showing ${shown} of ${total}</div>`;
+  }
+
+  const highCount = l => palletsOf(l).filter(needsChase).length;
+
+  function viewChase() {
+    let h = `<button class="cm-btn" data-a="refresh" ${running ? 'disabled' : ''}>⟳ Refresh now</button><button class="cm-btn sec" data-a="postall">📣 Post all in chase window</button>`;
+    if (state.note) h += `<p class="cm-err">${esc(state.note)}</p>`;
+    if (!state.loads.length) return h + `<p>${state.lastRefresh ? 'No loads in scope right now.' : 'Waiting for first data pull…'} Window: next ${cfg.horizonHrs}h, plus ${cfg.lateGraceHrs}h late.</p>`;
+
+    const ts = terms(state.q.chase);
+    const rows = state.loads.map(l => {
+      const loadHit = !ts.length || hit(loadHay(l), ts);
+      const pHits = ts.length ? palletsOf(l).filter(p => hit(norm(`${p.id} ${p.parent} `) + loadHay(l), ts)) : palletsOf(l);
+      return { l, loadHit, pHits };
+    }).filter(r => r.loadHit || r.pHits.length);
+
+    const cptCmp = (a, b) => ((a.cpt || a.sdt) - (b.cpt || b.sdt)) || (a.sdt - b.sdt);
+    const cmp = {
+      cpt: cptCmp,
+      dock: (a, b) => dockCmp(a, b) || cptCmp(a, b),
+      route: (a, b) => natural(a.route, b.route) || cptCmp(a, b),
+      high: (a, b) => (highCount(b) - highCount(a)) || cptCmp(a, b),
+      count: (a, b) => (palletsOf(b).length - palletsOf(a).length) || cptCmp(a, b),
+    }[cfg.sortChase] || cptCmp;
+    rows.sort((x, y) => cmp(x.l, y.l));
+
+    h += controls('chase', [['cpt', 'CPT time'], ['dock', 'Dock door'], ['route', 'Route'], ['high', 'Most high-dwell'], ['count', 'Most carts/pallets']], cfg.sortChase, rows.length, state.loads.length);
+    if (!rows.length) return h + `<p>Nothing matches “${esc(state.q.chase)}”.</p>`;
+
+    const doors = new Map();                         // CPT time -> dock doors of the loads under it
+    rows.forEach(({ l }) => { const k = (l.cpt || l.sdt).getTime(); if (!doors.has(k)) doors.set(k, new Set()); if (dockOf(l)) doors.get(k).add(dockOf(l)); });
+
+    let lastGrp = null;
+    return h + rows.map(({ l, loadHit, pHits }) => {
+      const m = minsTo(l);
+      const cls = m == null ? '' : m <= cfg.chaseLeadMin ? 'chase' : m <= cfg.chaseLeadMin + 30 ? 'warn' : '';
+      const hi = highCount(l);
+      const sent = GM_getValue('sent', {})[`${l.vrid}|${l.sdt.getTime()}|start`];
+      const g = l.cpt || l.sdt, gk = g.getTime();
+      const grp = (cfg.sortChase === 'cpt' && gk !== lastGrp) ? `<div class="cm-sub" style="margin:8px 0 3px;font-weight:bold">CPT ${fmtTime(g)} · Dock ${esc([...doors.get(gk)].join(', ') || '—')}</div>` : '';
+      lastGrp = gk;
+      const open = expanded.has(l.vrid) || (ts.length > 0 && !loadHit);
+      const summary = l.err ? '⚠ error' : !l.fetchedAt ? 'loading…' : `${palletsOf(l).length} plt${hi ? ` · <span style="color:#c62828">${hi} high</span>` : ''}${looseTotal(l) ? ` · ${looseTotal(l)} pkg` : ''}`;
+      return `${grp}<div class="cm-load ${cls} ${open ? 'x' : ''}">
+        <div class="cm-load-h" data-a="toggle" data-k="${esc(l.vrid)}">
+          <span>${esc(l.vrid)} <span class="cm-pill">${fmtTime(l.sdt)}</span><span class="cm-pill ${m <= cfg.chaseLeadMin ? 'red' : 'amb'}">${m < 0 ? Math.abs(Math.round(m)) + 'm late' : Math.round(m) + 'm'}</span><span class="cm-pill dock">Dock ${esc(dockOf(l) || '—')}</span>
+            <div class="cm-sub">${cptLabel(l)} · ${esc(l.route)} · ${esc(l.status)}</div></span>
+          <span style="text-align:right">${summary}${sent ? ' ✓' : ''}</span></div>
+        <div class="cm-cages">
+          <button class="cm-btn" data-a="post1" data-k="${esc(l.vrid)}">📣 Post to Slack</button><button class="cm-btn sec" data-a="scan1" data-k="${esc(l.vrid)}">↻ Refresh this load</button>
+          ${l.err ? `<div class="cm-err">${esc(l.err)}</div>` : ''}
+          ${l.skipped && l.skipped.length ? `<div class="cm-note">Ignored ${l.skipped.length} container(s) whose ID doesn't match ${esc(cfg.idRegex)} (e.g. ${esc(l.skipped[0])})</div>` : ''}
+          ${l.loose && looseTotal(l) ? `<div class="cm-note">Loose packages — received ${l.loose.received}, diverted ${l.loose.diverted}${l.loose.other ? `, other ${l.loose.other}` : ''}</div>` : ''}
+          ${groupByLocation(pHits).map(gr => `<div class="cm-loc">${esc(gr.loc)} <span class="cm-sub">(${gr.items.length})</span></div>${gr.items.map(p => `<div class="cm-row ${needsChase(p) ? 'hd' : ''}"><span>${esc(p.id)}</span><span>${fmtDur(dwellOf(p))}</span></div>`).join('')}`).join('') || (l.fetchedAt ? '<i>No carts/pallets in facility</i>' : '')}
+        </div></div>`;
+    }).join('');
+  }
+
+  function viewDwell() {
+    const total = allHigh().length;
+    const nFound = highList(true).length - total;
+    const hd = dwellList();
+    let h = '';
+    if (!total) h += `<p>${state.loads.some(l => l.fetchedAt) ? `No carts/pallets over ${cfg.dwellHrs}h dwell. 🎉` : 'No container data yet.'}</p>`;
+    else {
+      h += controls('dwell', [['cpt', 'CPT / departure'], ['dwell', 'Longest dwell'], ['loc', 'Location'], ['dock', 'Dock door'], ['id', 'ID']], cfg.sortDwell, hd.length, total);
+      if (!hd.length) h += `<p>Nothing matches “${esc(state.q.dwell)}”.</p>`;
+      else h += `<button class="cm-btn" data-a="print">🖨 Print ${hd.length} barcode${hd.length === 1 ? '' : 's'}</button><button class="cm-btn sec" data-a="copy">Copy list</button>
+      <div style="font-size:12px;color:#555;margin-bottom:6px">Over ${cfg.dwellHrs}h dwell. Click a barcode to enlarge it for scanning; tap ✓ once you've found it.</div>
+      ${hd.map(p => `<div class="cm-bc" data-a="enlarge" data-id="${esc(p.id)}"><div class="loc">${esc(p.parent)}</div><div class="id">${esc(p.id)}</div>${code128SVG(p.id, { module: 2, height: 50, label: false })}<div class="m">${cptLabel(p.load)} · Dock ${esc(dockOf(p.load) || '—')} · ${esc(p.load.route)} · departs ${fmtTime(p.load.sdt)} · <b>${fmtDur(p.dwellMin)}</b></div><button class="cm-btn sec" style="margin:4px 0 0" data-a="found" data-id="${esc(p.id)}">✓ Found</button></div>`).join('')}`;
+    }
+    if (nFound) h += `<div class="cm-note">${nFound} marked found · <a href="#" data-a="unfound">unmark all</a></div>`;
+    return h;
+  }
+
+  function viewSettings() {
+    const f = (id, label, val, type = 'text') => `<label>${label}</label><input type="${type}" id="${id}" value="${esc(val)}">`;
+    const sel = (id, label, val, opts) => `<label>${label}</label><select id="${id}">${opts.map(([v, t]) => `<option value="${v}" ${v === val ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
+    return `
+      ${f('s-mention', 'Mention (optional, e.g. &lt;!channel&gt;)', cfg.mention)}
+      <label><input type="checkbox" id="s-slack" ${cfg.slackEnabled ? 'checked' : ''}> Auto-send Slack alert at chase start (off by default)</label>
+      ${f('s-lead', 'Chase starts (minutes before departure)', cfg.chaseLeadMin, 'number')}
+      ${f('s-dwell', 'High dwell = more than (hours)', cfg.dwellHrs, 'number')}
+      ${f('s-horizon', 'Loads departing within next N hours', cfg.horizonHrs, 'number')}
+      ${f('s-grace', 'Also include loads late by up to (hours)', cfg.lateGraceHrs, 'number')}
+      ${f('s-lrefresh', 'Reload load list every (seconds)', cfg.loadRefreshSec, 'number')}
+      ${f('s-crefresh', 'Reload containers every (minutes)', cfg.containerRefreshMin, 'number')}
+      ${f('s-rem', 'Extra Slack updates at (minutes before, e.g. 15,5 — blank = none)', cfg.reminderMins)}
+      <label><input type="checkbox" id="s-notify" ${cfg.desktopNotify ? 'checked' : ''}> Desktop notification + beep at chase start (🔔 in the header mutes)</label>
+      <details><summary><b>Data pull (advanced)</b></summary>
+        ${f('s-node', 'Node ID override (blank = read from page)', cfg.nodeOverride)}
+        ${f('s-cats', 'Load categories', cfg.loadCategories)}
+        ${f('s-skip', 'Skip loads whose status matches', cfg.skipStatusRegex)}
+        ${f('s-area', 'Location types whose children are pallets', cfg.areaRegex)}
+        ${f('s-leaf', 'Child types always treated as pallets', cfg.leafRegex)}
+        ${f('s-idrx', 'Barcode ID pattern (regex)', cfg.idRegex)}
+        <label><input type="checkbox" id="s-strict" ${cfg.strictIds ? 'checked' : ''}> Only barcode IDs that match the pattern</label>
+        ${sel('s-bcf', 'If neither ID matches, use', cfg.barcodeField, [['label', 'label'], ['containerId', 'containerId']])}
+      </details>
+      <button class="cm-btn" data-a="save">Save</button>
+      <button class="cm-btn sec" data-a="test">Test Slack</button>
+      <button class="cm-btn sec" data-a="dump">Test data pull</button>
+      <button class="cm-btn sec" data-a="resetsent">Reset sent alerts</button>
+      ${state.dump ? `<pre style="white-space:pre-wrap;font-size:11px;background:#f6f6f6;padding:6px">${esc(state.dump)}</pre>` : ''}`;
+  }
+
+  function render() {
+    if (!state.open) { root.innerHTML = `<button id="cm-fab" data-a="open">🐒 ChaseMonkey</button>`; return; }
+    const prev = root.querySelector('#cm-body');
+    const scroll = prev ? prev.scrollTop : 0;
+    const ae = document.activeElement;
+    const keep = (ae && root.contains(ae) && ae.classList && ae.classList.contains('cm-q')) ? { id: ae.id, s: ae.selectionStart, e: ae.selectionEnd } : null;
+    const body = state.tab === 'chase' ? viewChase() : state.tab === 'dwell' ? viewDwell() : viewSettings();
+    root.innerHTML = `
+      <div id="cm-panel">
+        <div id="cm-head"><span>🐒 ChaseMonkey<small>${state.lastRefresh ? 'updated ' + fmtTime(state.lastRefresh) : 'no data yet'}</small></span>
+          <span><button data-a="mute" title="Mute beep and desktop notifications">${cfg.muted ? '🔕' : '🔔'}</button><button data-a="close" title="Minimise">—</button></span></div>
+        <div id="cm-tabs">
+          <button data-a="tab" data-t="chase" class="${state.tab === 'chase' ? 'on' : ''}">Chase</button>
+          <button data-a="tab" data-t="dwell" class="${state.tab === 'dwell' ? 'on' : ''}">High Dwell (${allHigh().length})</button>
+          <button data-a="tab" data-t="settings" class="${state.tab === 'settings' ? 'on' : ''}">Settings</button>
+        </div>
+        ${state.progress ? `<div id="cm-bar">${esc(state.progress)}</div>` : ''}
+        <div id="cm-body">${body}</div>
+        ${state.msg ? `<div id="cm-toast" class="${state.err ? 'err' : ''}">${esc(state.msg)}</div>` : ''}
+        <div id="cm-mark">Questions / Issues @jonamcms on slack</div>
+      </div>`;
+    root.querySelector('#cm-body').scrollTop = scroll;
+    if (keep) { const n = root.querySelector('#' + keep.id); if (n) { n.focus(); try { n.setSelectionRange(keep.s, keep.e); } catch (e) { /* ignore */ } } }
+    if (state.enlarge) {
+      const p = allHigh().find(x => x.id === state.enlarge);
+      if (p) root.insertAdjacentHTML('beforeend', `<div class="cm-bc big" data-a="shrink"><div class="loc" style="font-size:22px">${esc(p.parent)}</div><div class="id" style="font-size:20px">${esc(p.id)}</div>${code128SVG(p.id, { module: 3, height: 120, label: false })}<div class="m">${cptLabel(p.load)} · Dock ${esc(dockOf(p.load) || '—')} · ${esc(p.load.route)} · ${fmtDur(p.dwellMin)}</div></div>`);
+    }
+  }
+
+  async function testData() {
+    const out = [`Node: ${getNodeId() || '(not found)'}`];
+    try {
+      await refreshLoads();
+      out.push(`Loads in scope: ${state.loads.length}`);
+      out.push('Sample raw load: ' + JSON.stringify(state.rawLoad).slice(0, 900));
+      const l = state.loads[0];
+      if (l) {
+        const d = await api('getContainerDetailsForLoadGroupId', { loadGroupId: l.loadGroupId, vrId: l.vrid, status: 'inFaciltiy' });
+        const rootN = d && d.ret && d.ret.aaData && d.ret.aaData.ROOT_NODE;
+        out.push(`Container call for ${l.vrid}: ROOT_NODE ${Array.isArray(rootN) ? rootN.length + ' nodes' : 'MISSING'}`);
+        if (Array.isArray(rootN)) {
+          out.push('Location types: ' + [...new Set(rootN.map(n => n.container && n.container.contType))].join(', '));
+          const withKids = rootN.find(n => (n.childNodes || []).length);
+          if (withKids) out.push('Sample node: ' + JSON.stringify(withKids, (k, v) => k === 'childNodes' ? (v || []).slice(0, 1) : v).slice(0, 1400));
+          const ex = extract(rootN);
+          out.push(`Parsed: ${ex.pallets.length} carts/pallets matching ${cfg.idRegex}${ex.pallets.length ? ' e.g. ' + ex.pallets.slice(0, 3).map(x => x.id).join(', ') : ''}; ignored ${ex.skipped.length}${ex.skipped.length ? ' e.g. ' + ex.skipped.slice(0, 3).join(', ') : ''}; loose ${JSON.stringify(ex.loose)}`);
+        }
+      }
+    } catch (e) { out.push('ERROR: ' + e.message); }
+    state.dump = out.join('\n');
+    console.log('[ChaseMonkey]\n' + state.dump);
+    render();
+  }
+
+  root.addEventListener('click', e => {
+    const el = e.target.closest('[data-a]');
+    if (!el) return;
+    const a = el.dataset.a;
+    if (a === 'open') { state.open = true; render(); }
+    else if (a === 'close') { state.open = false; render(); }
+    else if (a === 'tab') { state.tab = el.dataset.t; render(); }
+    else if (a === 'refresh') refreshAll(true);
+    else if (a === 'toggle') { const k = el.dataset.k; expanded.has(k) ? expanded.delete(k) : expanded.add(k); render(); }
+    else if (a === 'post1') { const l = store.get(el.dataset.k); if (l) postLoad(l); }
+    else if (a === 'postall') postAll();
+    else if (a === 'scan1') { const l = store.get(el.dataset.k); if (l) refreshContainers(l).then(render); }
+    else if (a === 'clearq') { state.q[el.dataset.t] = ''; render(); }
+    else if (a === 'mute') { cfg.muted = !cfg.muted; saveCfg(); render(); }
+    else if (a === 'found') { e.preventDefault(); const f = foundMap(); f[el.dataset.id] = Date.now(); GM_setValue('found', f); render(); }
+    else if (a === 'unfound') { e.preventDefault(); GM_setValue('found', {}); render(); }
+    else if (a === 'enlarge') { state.enlarge = el.dataset.id; render(); }
+    else if (a === 'shrink') { state.enlarge = null; render(); }
+    else if (a === 'print') printBarcodes();
+    else if (a === 'copy') {
+      const txt = dwellList().map(p => `${p.parent}\t${p.id}\t${cptLabel(p.load)}\tDock ${dockOf(p.load) || '-'}\t${fmtDur(p.dwellMin)}\t${p.load.vrid}`).join('\n');
+      navigator.clipboard.writeText(txt).then(() => flash('Copied'), () => flash('Copy failed', true));
+    }
+    else if (a === 'save') {
+      const v = id => root.querySelector(id).value;
+      cfg.mention = v('#s-mention').trim();
+      cfg.slackEnabled = root.querySelector('#s-slack').checked;
+      cfg.chaseLeadMin = +v('#s-lead') || 30;
+      cfg.dwellHrs = +v('#s-dwell') || 3;
+      cfg.horizonHrs = +v('#s-horizon') || 4;
+      cfg.lateGraceHrs = +v('#s-grace') || 0;
+      cfg.loadRefreshSec = Math.max(15, +v('#s-lrefresh') || 60);
+      cfg.containerRefreshMin = Math.max(1, +v('#s-crefresh') || 5);
+      cfg.reminderMins = v('#s-rem').trim();
+      cfg.desktopNotify = root.querySelector('#s-notify').checked;
+      if (cfg.desktopNotify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+      cfg.nodeOverride = v('#s-node').trim();
+      cfg.loadCategories = v('#s-cats').trim() || DEFAULTS.loadCategories;
+      cfg.skipStatusRegex = v('#s-skip');
+      cfg.areaRegex = v('#s-area');
+      cfg.leafRegex = v('#s-leaf');
+      cfg.barcodeField = v('#s-bcf');
+      cfg.idRegex = v('#s-idrx').trim() || DEFAULTS.idRegex;
+      cfg.strictIds = root.querySelector('#s-strict').checked;
+      saveCfg(); restartTimers(); refreshAll(true); flash('Settings saved');
+    }
+    else if (a === 'test') {
+      slackPost(`${cfg.mention ? cfg.mention + ' ' : ''}:monkey: ChaseMonkey test message — Slack integration is working.`).then(() => flash('Test message sent'), err => flash(err.message, true));
+    }
+    else if (a === 'dump') testData();
+    else if (a === 'resetsent') { GM_setValue('sent', {}); flash('Sent-alert history cleared'); }
+  });
+
+  let qTimer;
+  root.addEventListener('input', e => {
+    const t = e.target;
+    if (!t.classList || !t.classList.contains('cm-q')) return;
+    state.q[t.id.replace('cm-q-', '')] = t.value;      // state updates instantly; only the redraw is debounced
+    clearTimeout(qTimer); qTimer = setTimeout(render, 150);
+  });
+  root.addEventListener('change', e => {
+    const t = e.target;
+    if (!t.classList || !t.classList.contains('cm-sort')) return;
+    const tab = t.id.replace('cm-sort-', '');
+    cfg[tab === 'chase' ? 'sortChase' : 'sortDwell'] = t.value;
+    saveCfg(); render();
+  });
+
+  // drag the panel by its header
+  let drag = null;
+  root.addEventListener('mousedown', e => {
+    if (e.target.closest('button') || !e.target.closest('#cm-head')) return;
+    const r = root.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    e.preventDefault();
+  });
+  document.addEventListener('mousemove', e => {
+    if (!drag) return;
+    root.style.left = (e.clientX - drag.dx) + 'px'; root.style.top = (e.clientY - drag.dy) + 'px';
+    root.style.right = 'auto'; root.style.bottom = 'auto';
+  });
+  document.addEventListener('mouseup', () => { if (drag) { GM_setValue('pos', { left: root.style.left, top: root.style.top }); drag = null; } });
+
+  /* ================================================================== *
+   * TIMERS
+   * ================================================================== */
+  let tPull, tSlack;
+  function restartTimers() {
+    clearInterval(tPull); clearInterval(tSlack);
+    tPull = setInterval(() => refreshAll(false), cfg.loadRefreshSec * 1000);
+    tSlack = setInterval(() => { checkChase(); if (state.tab !== 'settings' && !state.enlarge) render(); }, 15000);
+  }
+
+  GM_registerMenuCommand('ChaseMonkey: toggle panel', () => { state.open = !state.open; render(); });
+  GM_registerMenuCommand('ChaseMonkey: refresh now', () => refreshAll(true));
+
+  render();
+  setTimeout(() => refreshAll(true), 2000);     // give the page a moment to populate its node selector
+  restartTimers();
+})();
