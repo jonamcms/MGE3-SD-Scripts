@@ -70,7 +70,7 @@
   const rx = (s, f = 'i') => { try { return new RegExp(s, f); } catch (e) { return /$^/; } };
 
   const MON = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
-  function parseDMY(s) {             // "11-Dec-26 11:45" (same format the example script parses for parentChildAssTime)
+  function parseDMY(s) {             // "11-Dec-26 11:45" (same format for parentChildAssTime)
     const m = String(s || '').match(/(\d{1,2})-([A-Za-z]{3})-(\d{2,4})\s+(\d{1,2}):(\d{2})/);
     if (!m) return null;
     let y = +m[3]; if (y < 100) y += 2000;
@@ -118,7 +118,7 @@
   }
 
   async function refreshLoads() {
-    // The API takes wall-clock time expressed as epoch ms (same shift the example script applies).
+    // The API takes wall-clock time expressed as epoch ms.
     const localNow = Date.now() - new Date().getTimezoneOffset() * 60000;
     const data = await api('getOutboundDockView', {
       startDate: localNow - cfg.lateGraceHrs * 3600e3,
@@ -147,7 +147,7 @@
     state.loads = keep.sort((a, b) => ((a.cpt || a.sdt) - (b.cpt || b.sdt)) || (a.sdt - b.sdt));
   }
 
-  // NOTE: "inFaciltiy" is spelled that way in the real API (the example script uses the same spelling).
+  // NOTE: "inFaciltiy" is spelled that way in the real API (this is unforteuntly spelled incorrectly).
   async function refreshContainers(l) {
     if (!l.loadGroupId) { l.err = 'No loadGroupId on this load'; return; }
     try {
